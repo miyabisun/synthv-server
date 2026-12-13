@@ -30,22 +30,20 @@ cp scripts/SynthVServerBridge.lua scripts/StopSynthVServerBridge.lua \
   "$HOME/Library/Application Support/Dreamtonics/Synthesizer V Studio 2/scripts/"
 ```
 
-3. Synthesizer V Studio 2 Pro で **スクリプト → スクリプトを再読み込み** → **SynthV Server → Start Bridge** を実行します。
-
-4. `LaunchAgent` で常駐させる場合（GUI セッション `Aqua` 上で稼働）:
+3. `LaunchAgent` で常駐させる場合（GUI セッション `Aqua` 上で稼働）:
 
 ```bash
 cp deploy/local.synthv-server.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.synthv-server.plist
 ```
 
-5. WAV 自動書き出しを使う場合は、macOS の **システム設定 → プライバシーとセキュリティ → アクセシビリティ** で `~/.local/bin/synthv-server`（または `osascript` を起動するホスト）を許可してください。SynthV 2 側で `Export to Files` にショートカットを割り当てた場合は、環境変数 `SYNTHV_EXPORT_SHORTCUT`（例: `cmd+shift+e`）を設定できます。
+4. macOS の **システム設定 → プライバシーとセキュリティ → アクセシビリティ** で `~/.local/bin/synthv-server` を初回のみ許可してください。許可後は `synthv-server` が Lua ブリッジの未接続を検知して自動でメニューバーから `Start Bridge` を開始します（手動実行不要）。WAV 書き出しで `Export to Files` にカスタムショートカットを割り当てた場合は、環境変数 `SYNTHV_EXPORT_SHORTCUT`（例: `cmd+shift+e`）を設定できます。
 
 ## 主な MCP ツール
 
 | カテゴリ | ツール |
 |---|---|
-| 状態・プロジェクト | `synthv_status`, `synthv_get_project`, `synthv_set_tempo`, `synthv_remove_tempo`, `synthv_set_meter`, `synthv_remove_meter` |
+| 状態・プロジェクト | `synthv_status`, `synthv_ensure_ready`, `synthv_get_project`, `synthv_set_tempo`, `synthv_remove_tempo`, `synthv_set_meter`, `synthv_remove_meter` |
 | トラック | `synthv_list_tracks`, `synthv_add_track`, `synthv_update_track`, `synthv_remove_track` |
 | ノート・歌詞 | `synthv_get_notes`, `synthv_add_notes`, `synthv_update_notes`, `synthv_remove_notes` |
 | 調声パラメータ | `synthv_get_parameter`, `synthv_set_parameter_points`, `synthv_remove_parameter_points` |

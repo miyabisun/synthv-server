@@ -423,6 +423,16 @@ impl Tools {
     }
 
     #[tool(
+        description = "Ensure Synthesizer V Studio 2 Pro is running and its Lua bridge is started (auto-launching the app and triggering Scripts > SynthV Server > Start Bridge if needed)."
+    )]
+    async fn synthv_ensure_ready(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        match self.bridge.ensure_ready().await {
+            Ok(status) => json_ok(&json!(status)),
+            Err(err) => tool_error(err.to_string()),
+        }
+    }
+
+    #[tool(
         description = "Get current Synthesizer V Studio 2 project metadata (filename, duration, tempo marks, meter marks, track count, blicks per beat)."
     )]
     async fn synthv_get_project(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {

@@ -94,6 +94,12 @@ mod tests {
                 }
             })
         }
+        fn ensure_ready(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<BridgeStatus, ProtocolError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(self.status().await) })
+        }
     }
 
     struct DummyExporter {

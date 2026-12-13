@@ -83,6 +83,12 @@ impl Bridge for MockBridge {
             }
         })
     }
+
+    fn ensure_ready(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeStatus, ProtocolError>> + Send + '_>> {
+        Box::pin(async { Ok(self.status().await) })
+    }
 }
 
 struct MockExporter {
@@ -165,6 +171,7 @@ async fn mcp_lists_all_crud_and_export_tools() {
 
     for expected in [
         "synthv_status",
+        "synthv_ensure_ready",
         "synthv_get_project",
         "synthv_set_tempo",
         "synthv_remove_tempo",

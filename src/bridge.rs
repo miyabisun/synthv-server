@@ -99,6 +99,96 @@ impl ProcessChecker for SystemProcessChecker {
     }
 }
 
+/// Abstraction for automatically starting the Lua bridge inside Synthesizer V Studio.
+pub trait BridgeStarter: Send + Sync {
+    fn start_bridge(&self) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>>;
+}
+
+/// Starts `SynthVServerBridge.lua` via macOS menu bar (`Scripts > SynthV Server > Start Bridge`).
+#[derive(Debug, Default)]
+pub struct MacOsBridgeStarter;
+
+/// Builds the `AppleScript` to click `Scripts > SynthV Server > Start Bridge` (English or Japanese UI).
+#[must_use]
+pub fn build_start_bridge_applescript() -> &'static str {
+    r#"tell application "Synthesizer V Studio 2 Pro" to activate
+delay 0.3
+tell application "System Events"
+  tell process "synthv-studio"
+    set scriptMenu to missing value
+    repeat with mbi in menu bar items of menu bar 1
+      set mname to name of mbi
+      if mname is "Scripts" or mname is "スクリプト" then
+        set scriptMenu to menu 1 of mbi
+        exit repeat
+      end if
+    end repeat
+    if scriptMenu is missing value then
+      error "Scripts menu not found in Synthesizer V Studio 2 Pro"
+    end if
+    set catItem to missing value
+    repeat with mi in menu items of scriptMenu
+      try
+        if name of mi is "SynthV Server" then
+          set catItem to mi
+          exit repeat
+        end if
+      end try
+    end repeat
+    if catItem is missing value then
+      repeat with mi in menu items of scriptMenu
+        try
+          set n to name of mi
+          if n contains "Rescan" or n contains "再読み込み" then
+            click mi
+            delay 0.5
+            exit repeat
+          end if
+        end try
+      end repeat
+      repeat with mi in menu items of scriptMenu
+        try
+          if name of mi is "SynthV Server" then
+            set catItem to mi
+            exit repeat
+          end if
+        end try
+      end repeat
+    end if
+    if catItem is missing value then
+      error "Menu item 'SynthV Server' not found under Scripts"
+    end if
+    click menu item "Start Bridge" of menu 1 of catItem
+  end tell
+end tell"#
+}
+
+impl BridgeStarter for MacOsBridgeStarter {
+    fn start_bridge(&self) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
+        Box::pin(async {
+            let fut = tokio::process::Command::new("osascript")
+                .args(["-e", build_start_bridge_applescript()])
+                .output();
+            let output = tokio::time::timeout(Duration::from_secs(6), fut)
+                .await
+                .map_err(|_| {
+                    ProtocolError::BridgeNotRunning(
+                        "auto-start via AppleScript timed out (grant Accessibility permission to synthv-server)".to_owned(),
+                    )
+                })?
+                .map_err(|e| ProtocolError::Io(format!("failed to invoke osascript: {e}")))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(ProtocolError::BridgeNotRunning(format!(
+                    "auto-start failed (grant Accessibility permission to synthv-server): {stderr}"
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Abstract bridge interface so MCP handlers and tests do not depend on filesystem I/O.
 pub trait Bridge: Send + Sync {
     fn send<'a>(
@@ -108,6 +198,10 @@ pub trait Bridge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
 
     fn status(&self) -> Pin<Box<dyn Future<Output = BridgeStatus> + Send + '_>>;
+
+    fn ensure_ready(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeStatus, ProtocolError>> + Send + '_>>;
 }
 
 /// Atomic file-based IPC bridge communicating with `SynthVServerBridge.lua`.
@@ -116,7 +210,9 @@ pub struct FileBridge {
     timeout: Duration,
     poll_interval: Duration,
     heartbeat_max_age_secs: u64,
+    auto_start_wait: Duration,
     process_checker: Arc<dyn ProcessChecker>,
+    bridge_starter: Option<Arc<dyn BridgeStarter>>,
     request_lock: Mutex<()>,
 }
 
@@ -129,9 +225,18 @@ impl FileBridge {
             timeout: Duration::from_secs(10),
             poll_interval: Duration::from_millis(25),
             heartbeat_max_age_secs: 6,
+            auto_start_wait: Duration::from_secs(4),
             process_checker,
+            bridge_starter: None,
             request_lock: Mutex::new(()),
         }
+    }
+
+    /// Attaches a `BridgeStarter` used to auto-start the Lua bridge when disconnected.
+    #[must_use]
+    pub fn with_bridge_starter(mut self, starter: Arc<dyn BridgeStarter>) -> Self {
+        self.bridge_starter = Some(starter);
+        self
     }
 
     /// Overrides the per-request response timeout.
@@ -145,6 +250,13 @@ impl FileBridge {
     #[must_use]
     pub fn with_heartbeat_max_age_secs(mut self, secs: u64) -> Self {
         self.heartbeat_max_age_secs = secs;
+        self
+    }
+
+    /// Overrides how long to wait for a heartbeat after auto-starting the bridge.
+    #[must_use]
+    pub fn with_auto_start_wait(mut self, wait: Duration) -> Self {
+        self.auto_start_wait = wait;
         self
     }
 
@@ -179,6 +291,44 @@ impl FileBridge {
             .ok()?;
         serde_json::from_str::<BridgeHeartbeat>(&raw).ok()
     }
+
+    async fn is_bridge_alive(&self) -> bool {
+        let now = unix_now_secs();
+        self.read_heartbeat()
+            .await
+            .is_some_and(|hb| is_heartbeat_fresh(&hb, now, self.heartbeat_max_age_secs))
+    }
+
+    async fn ensure_bridge_connected(&self) -> Result<(), ProtocolError> {
+        if self.is_bridge_alive().await {
+            return Ok(());
+        }
+        if let Some(starter) = &self.bridge_starter {
+            starter.start_bridge().await?;
+            let deadline = Instant::now() + self.auto_start_wait;
+            while Instant::now() < deadline {
+                if self.is_bridge_alive().await {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            return Err(ProtocolError::BridgeNotRunning(
+                "auto-start ran but heartbeat did not appear in time".to_owned(),
+            ));
+        }
+
+        let now = unix_now_secs();
+        match self.read_heartbeat().await {
+            Some(hb) => Err(ProtocolError::BridgeNotRunning(format!(
+                "heartbeat stale or stopped (status={}, age={}s)",
+                hb.status,
+                now.saturating_sub(hb.timestamp)
+            ))),
+            None => Err(ProtocolError::BridgeNotRunning(
+                "heartbeat.json not found".to_owned(),
+            )),
+        }
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -212,22 +362,7 @@ impl Bridge for FileBridge {
                 return Err(ProtocolError::SynthVNotRunning);
             }
 
-            let now = unix_now_secs();
-            match self.read_heartbeat().await {
-                Some(hb) if is_heartbeat_fresh(&hb, now, self.heartbeat_max_age_secs) => {}
-                Some(hb) => {
-                    return Err(ProtocolError::BridgeNotRunning(format!(
-                        "heartbeat stale or stopped (status={}, age={}s)",
-                        hb.status,
-                        now.saturating_sub(hb.timestamp)
-                    )));
-                }
-                None => {
-                    return Err(ProtocolError::BridgeNotRunning(
-                        "heartbeat.json not found".to_owned(),
-                    ));
-                }
-            }
+            self.ensure_bridge_connected().await?;
 
             self.ensure_dirs().await?;
 
@@ -282,6 +417,37 @@ impl Bridge for FileBridge {
                 heartbeat,
                 bridge_dir: self.bridge_dir.display().to_string(),
             }
+        })
+    }
+
+    fn ensure_ready(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeStatus, ProtocolError>> + Send + '_>> {
+        Box::pin(async move {
+            let _guard = self.request_lock.lock().await;
+            if !self.process_checker.check().await.running {
+                let status = tokio::process::Command::new("open")
+                    .args(["-a", "Synthesizer V Studio 2 Pro"])
+                    .status()
+                    .await
+                    .map_err(|e| ProtocolError::Io(format!("failed to launch SynthV: {e}")))?;
+                if !status.success() {
+                    return Err(ProtocolError::SynthVNotRunning);
+                }
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    if self.process_checker.check().await.running {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if !self.process_checker.check().await.running {
+                    return Err(ProtocolError::SynthVNotRunning);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            self.ensure_bridge_connected().await?;
+            Ok(self.status().await)
         })
     }
 }
@@ -418,6 +584,94 @@ mod tests {
         assert!(
             leftover.is_empty(),
             "timed-out request file must be cleaned up"
+        );
+    }
+
+    struct MockBridgeStarter {
+        bridge_dir: PathBuf,
+        fail: bool,
+    }
+
+    impl BridgeStarter for MockBridgeStarter {
+        fn start_bridge(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
+            let dir = self.bridge_dir.clone();
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    return Err(ProtocolError::BridgeNotRunning(
+                        "permission denied".to_owned(),
+                    ));
+                }
+                write_heartbeat(&dir, "running", unix_now_secs());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_starts_bridge_when_disconnected_and_completes_request() {
+        let tmp = TempDir::new().unwrap();
+        let bridge = Arc::new(
+            FileBridge::new(
+                tmp.path().to_path_buf(),
+                Arc::new(MockProcessChecker { running: true }),
+            )
+            .with_bridge_starter(Arc::new(MockBridgeStarter {
+                bridge_dir: tmp.path().to_path_buf(),
+                fail: false,
+            })),
+        );
+
+        let pending_path = bridge.requests_dir().join("pending.json");
+        let resp_dir = bridge.responses_dir();
+        let worker = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(raw) = tokio::fs::read_to_string(&pending_path).await {
+                    let _ = tokio::fs::remove_file(&pending_path).await;
+                    let req: BridgeRequest = serde_json::from_str(&raw).unwrap();
+                    let resp = BridgeResponse {
+                        id: req.id.clone(),
+                        ok: true,
+                        data: Some(json!({"recovered": true})),
+                        error: None,
+                    };
+                    let target = resp_dir.join(format!("{}.json", req.id));
+                    atomic_write(&target, &serde_json::to_vec(&resp).unwrap())
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let data = bridge.send("get_project", json!({})).await.unwrap();
+        worker.await.unwrap();
+        assert_eq!(
+            data,
+            json!({"recovered": true}),
+            "auto-start should recover disconnected bridge and complete request"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_start_failure_returns_bridge_not_running_without_hanging() {
+        let tmp = TempDir::new().unwrap();
+        let bridge = FileBridge::new(
+            tmp.path().to_path_buf(),
+            Arc::new(MockProcessChecker { running: true }),
+        )
+        .with_bridge_starter(Arc::new(MockBridgeStarter {
+            bridge_dir: tmp.path().to_path_buf(),
+            fail: true,
+        }));
+
+        let err = bridge.send("get_project", json!({})).await.unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::BridgeNotRunning(_)),
+            "failed auto-start must surface BridgeNotRunning"
         );
     }
 }

@@ -3,7 +3,7 @@
 use std::{env, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use synthv_server::{
-    bridge::{FileBridge, SystemProcessChecker},
+    bridge::{FileBridge, MacOsBridgeStarter, SystemProcessChecker},
     export::MacOsExporter,
 };
 use tokio::net::TcpListener;
@@ -36,10 +36,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let bridge = Arc::new(FileBridge::new(
-        bridge_dir.clone(),
-        Arc::new(SystemProcessChecker),
-    ));
+    let bridge = Arc::new(
+        FileBridge::new(bridge_dir.clone(), Arc::new(SystemProcessChecker))
+            .with_bridge_starter(Arc::new(MacOsBridgeStarter)),
+    );
     let exporter = Arc::new(MacOsExporter::new(export_dir.clone(), export_shortcut));
 
     let listener = TcpListener::bind(bind_addr).await?;
