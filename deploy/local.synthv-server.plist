@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.synthv-server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miyabi/.local/bin/synthv-server</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PORT</key>
+    <string>5019</string>
+    <key>SYNTHV_BRIDGE_DIR</key>
+    <string>/tmp/synthv-server</string>
+    <key>SYNTHV_EXPORT_DIR</key>
+    <string>/tmp/synthv-server/exports</string>
+    <key>RUST_LOG</key>
+    <string>info</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/miyabi/Library/Logs/synthv-server.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miyabi/Library/Logs/synthv-server.err.log</string>
+</dict>
+</plist>

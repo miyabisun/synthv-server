@@ -1,0 +1,33 @@
+[package]
+name = "synthv-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "MCP server and automation bridge for Synthesizer V Studio 2 Pro"
+
+[dependencies]
+axum = "0.8.9"
+rmcp = { version = "3.11.0", features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.53.1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.7.0", features = ["trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.19"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+missing_assert_message = "warn"
+
+[profile.release]
+opt-level = 3
+lto = false
+strip = true
+codegen-units = 16
