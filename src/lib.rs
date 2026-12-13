@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod export;
+pub mod macos_ax;
 pub mod mcp;
 pub mod protocol;
 pub mod svp;
@@ -89,6 +90,7 @@ mod tests {
                         rss_kb: Some(40_000),
                     },
                     bridge_connected: true,
+                    accessibility_trusted: true,
                     heartbeat: None,
                     bridge_dir: "/tmp/test".to_owned(),
                 }

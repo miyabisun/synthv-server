@@ -13,9 +13,12 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::protocol::{
-    BridgeHeartbeat, BridgeRequest, BridgeResponse, ProtocolError, decode_bridge_response,
-    is_heartbeat_fresh,
+use crate::{
+    macos_ax,
+    protocol::{
+        BridgeHeartbeat, BridgeRequest, BridgeResponse, ProtocolError, decode_bridge_response,
+        is_heartbeat_fresh,
+    },
 };
 
 /// Observed status of the Synthesizer V Studio host process.
@@ -31,6 +34,7 @@ pub struct ProcessInfo {
 pub struct BridgeStatus {
     pub synthv: ProcessInfo,
     pub bridge_connected: bool,
+    pub accessibility_trusted: bool,
     pub heartbeat: Option<BridgeHeartbeat>,
     pub bridge_dir: String,
 }
@@ -101,90 +105,30 @@ impl ProcessChecker for SystemProcessChecker {
 
 /// Abstraction for automatically starting the Lua bridge inside Synthesizer V Studio.
 pub trait BridgeStarter: Send + Sync {
-    fn start_bridge(&self) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>>;
+    fn start_bridge(
+        &self,
+        pid: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>>;
 }
 
-/// Starts `SynthVServerBridge.lua` via macOS menu bar (`Scripts > SynthV Server > Start Bridge`).
+/// Starts `SynthVServerBridge.lua` via native macOS Accessibility (`AXUIElement`) API
+/// on `Scripts > SynthV Server > Start Bridge`.
 #[derive(Debug, Default)]
 pub struct MacOsBridgeStarter;
 
-/// Builds the `AppleScript` to click `Scripts > SynthV Server > Start Bridge` (English or Japanese UI).
-#[must_use]
-pub fn build_start_bridge_applescript() -> &'static str {
-    r#"tell application "Synthesizer V Studio 2 Pro" to activate
-delay 0.3
-tell application "System Events"
-  tell process "synthv-studio"
-    set scriptMenu to missing value
-    repeat with mbi in menu bar items of menu bar 1
-      set mname to name of mbi
-      if mname is "Scripts" or mname is "スクリプト" then
-        set scriptMenu to menu 1 of mbi
-        exit repeat
-      end if
-    end repeat
-    if scriptMenu is missing value then
-      error "Scripts menu not found in Synthesizer V Studio 2 Pro"
-    end if
-    set catItem to missing value
-    repeat with mi in menu items of scriptMenu
-      try
-        if name of mi is "SynthV Server" then
-          set catItem to mi
-          exit repeat
-        end if
-      end try
-    end repeat
-    if catItem is missing value then
-      repeat with mi in menu items of scriptMenu
-        try
-          set n to name of mi
-          if n contains "Rescan" or n contains "再読み込み" then
-            click mi
-            delay 0.5
-            exit repeat
-          end if
-        end try
-      end repeat
-      repeat with mi in menu items of scriptMenu
-        try
-          if name of mi is "SynthV Server" then
-            set catItem to mi
-            exit repeat
-          end if
-        end try
-      end repeat
-    end if
-    if catItem is missing value then
-      error "Menu item 'SynthV Server' not found under Scripts"
-    end if
-    click menu item "Start Bridge" of menu 1 of catItem
-  end tell
-end tell"#
-}
-
 impl BridgeStarter for MacOsBridgeStarter {
-    fn start_bridge(&self) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
-        Box::pin(async {
-            let fut = tokio::process::Command::new("osascript")
-                .args(["-e", build_start_bridge_applescript()])
-                .output();
-            let output = tokio::time::timeout(Duration::from_secs(6), fut)
-                .await
-                .map_err(|_| {
-                    ProtocolError::BridgeNotRunning(
-                        "auto-start via AppleScript timed out (grant Accessibility permission to synthv-server)".to_owned(),
-                    )
-                })?
-                .map_err(|e| ProtocolError::Io(format!("failed to invoke osascript: {e}")))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                return Err(ProtocolError::BridgeNotRunning(format!(
-                    "auto-start failed (grant Accessibility permission to synthv-server): {stderr}"
-                )));
-            }
-            Ok(())
+    fn start_bridge(
+        &self,
+        pid: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
+        Box::pin(async move {
+            let pid_i32 = i32::try_from(pid)
+                .map_err(|_| ProtocolError::InvalidInput(format!("pid {pid} out of i32 range")))?;
+            let res =
+                tokio::task::spawn_blocking(move || macos_ax::click_start_bridge_menu(pid_i32))
+                    .await
+                    .map_err(|e| ProtocolError::Io(format!("AX task join error: {e}")))?;
+            res.map_err(ProtocolError::BridgeNotRunning)
         })
     }
 }
@@ -299,12 +243,12 @@ impl FileBridge {
             .is_some_and(|hb| is_heartbeat_fresh(&hb, now, self.heartbeat_max_age_secs))
     }
 
-    async fn ensure_bridge_connected(&self) -> Result<(), ProtocolError> {
+    async fn ensure_bridge_connected(&self, pid: u32) -> Result<(), ProtocolError> {
         if self.is_bridge_alive().await {
             return Ok(());
         }
         if let Some(starter) = &self.bridge_starter {
-            starter.start_bridge().await?;
+            starter.start_bridge(pid).await?;
             let deadline = Instant::now() + self.auto_start_wait;
             while Instant::now() < deadline {
                 if self.is_bridge_alive().await {
@@ -358,11 +302,11 @@ impl Bridge for FileBridge {
             let _guard = self.request_lock.lock().await;
 
             let proc_info = self.process_checker.check().await;
-            if !proc_info.running {
+            let Some(pid) = proc_info.pid.filter(|_| proc_info.running) else {
                 return Err(ProtocolError::SynthVNotRunning);
-            }
+            };
 
-            self.ensure_bridge_connected().await?;
+            self.ensure_bridge_connected(pid).await?;
 
             self.ensure_dirs().await?;
 
@@ -414,6 +358,7 @@ impl Bridge for FileBridge {
             BridgeStatus {
                 synthv,
                 bridge_connected,
+                accessibility_trusted: macos_ax::is_accessibility_trusted(),
                 heartbeat,
                 bridge_dir: self.bridge_dir.display().to_string(),
             }
@@ -425,7 +370,8 @@ impl Bridge for FileBridge {
     ) -> Pin<Box<dyn Future<Output = Result<BridgeStatus, ProtocolError>> + Send + '_>> {
         Box::pin(async move {
             let _guard = self.request_lock.lock().await;
-            if !self.process_checker.check().await.running {
+            let mut proc_info = self.process_checker.check().await;
+            if !proc_info.running {
                 let status = tokio::process::Command::new("open")
                     .args(["-a", "Synthesizer V Studio 2 Pro"])
                     .status()
@@ -436,17 +382,19 @@ impl Bridge for FileBridge {
                 }
                 let deadline = Instant::now() + Duration::from_secs(15);
                 while Instant::now() < deadline {
-                    if self.process_checker.check().await.running {
+                    proc_info = self.process_checker.check().await;
+                    if proc_info.running {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                if !self.process_checker.check().await.running {
+                if !proc_info.running {
                     return Err(ProtocolError::SynthVNotRunning);
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            self.ensure_bridge_connected().await?;
+            let pid = proc_info.pid.ok_or(ProtocolError::SynthVNotRunning)?;
+            self.ensure_bridge_connected(pid).await?;
             Ok(self.status().await)
         })
     }
@@ -595,6 +543,7 @@ mod tests {
     impl BridgeStarter for MockBridgeStarter {
         fn start_bridge(
             &self,
+            _pid: u32,
         ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
             let dir = self.bridge_dir.clone();
             let fail = self.fail;

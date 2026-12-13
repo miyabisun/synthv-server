@@ -78,6 +78,7 @@ impl Bridge for MockBridge {
                     rss_kb: running.then_some(42_448),
                 },
                 bridge_connected: running,
+                accessibility_trusted: running,
                 heartbeat: None,
                 bridge_dir: "/tmp/mock".to_owned(),
             }

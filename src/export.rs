@@ -10,6 +10,8 @@ use std::{
 use serde::Serialize;
 
 use crate::{
+    bridge::{ProcessChecker, SystemProcessChecker},
+    macos_ax,
     protocol::{ProtocolError, validate_export_name},
     wav::{WavInfo, parse_wav_bytes},
 };
@@ -64,6 +66,24 @@ impl MacOsExporter {
     }
 
     async fn trigger_export(&self, target_dir: &Path, stem: &str) -> Result<(), ProtocolError> {
+        if self.shortcut.is_none() {
+            let proc_info = SystemProcessChecker.check().await;
+            let Some(pid) = proc_info.pid.filter(|_| proc_info.running) else {
+                return Err(ProtocolError::SynthVNotRunning);
+            };
+            let pid_i32 = i32::try_from(pid)
+                .map_err(|_| ProtocolError::InvalidInput(format!("pid {pid} out of i32 range")))?;
+            let res = tokio::task::spawn_blocking(move || {
+                macos_ax::click_export_to_files_button(pid_i32)
+            })
+            .await
+            .map_err(|e| ProtocolError::Io(format!("AX export task join error: {e}")))?;
+            return res.map_err(|message| ProtocolError::BridgeError {
+                code: "export_trigger_failed".to_owned(),
+                message,
+            });
+        }
+
         let script = build_applescript(target_dir, stem, self.shortcut.as_deref());
         let output = tokio::process::Command::new("osascript")
             .args(["-e", &script])
@@ -75,9 +95,7 @@ impl MacOsExporter {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             return Err(ProtocolError::BridgeError {
                 code: "export_trigger_failed".to_owned(),
-                message: format!(
-                    "macOS export automation failed (ensure Accessibility permission is granted to synthv-server): {stderr}"
-                ),
+                message: format!("macOS export automation failed: {stderr}"),
             });
         }
         Ok(())
