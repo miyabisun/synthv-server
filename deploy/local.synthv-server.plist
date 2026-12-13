@@ -6,7 +6,7 @@
   <string>local.synthv-server</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/miyabi/.local/bin/synthv-server</string>
+    <string>/Users/miyabi/Applications/SynthVServer.app/Contents/MacOS/synthv-server</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
