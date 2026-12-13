@@ -265,18 +265,14 @@ mod macos {
             .ok_or_else(|| "Scripts menu has no dropdown AXMenu".to_owned())?;
 
         let mut script_items = attr_children(scripts_menu.as_ptr(), "AXChildren");
-        let mut cat_item = find_menu_item_by_title(&script_items, |t| t == "SynthV Server");
-
-        if cat_item.is_none() {
-            if let Some(rescan) = find_menu_item_by_title(&script_items, |t| {
-                t.contains("Rescan") || t.contains("再読み込み")
-            }) {
-                let _ = press(rescan.as_ptr());
-                thread::sleep(Duration::from_millis(600));
-                script_items = attr_children(scripts_menu.as_ptr(), "AXChildren");
-                cat_item = find_menu_item_by_title(&script_items, |t| t == "SynthV Server");
-            }
+        if let Some(rescan) = find_menu_item_by_title(&script_items, |t| {
+            t.contains("Rescan") || t.contains("再読み込み")
+        }) {
+            let _ = press(rescan.as_ptr());
+            thread::sleep(Duration::from_millis(500));
+            script_items = attr_children(scripts_menu.as_ptr(), "AXChildren");
         }
+        let cat_item = find_menu_item_by_title(&script_items, |t| t == "SynthV Server");
 
         let cat_item = cat_item.ok_or_else(|| {
             format!(

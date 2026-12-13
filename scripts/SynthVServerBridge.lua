@@ -299,13 +299,31 @@ local function get_track_checked(project, track_id)
   return project:getTrack(id)
 end
 
-local function get_group_checked(track, group_index)
-  local idx = tonumber(group_index) or 1
+local function get_group_checked(project, track, group_index, create_if_missing)
+  local idx = tonumber(group_index)
+  if not idx or idx == 1 then
+    -- Synthesizer V Studio 2 forbids addNote on the track's main group (index 1).
+    -- Default to the first non-main NoteGroup (index 2), creating one on write if needed.
+    if track:getNumGroups() >= 2 then
+      local ref = track:getGroupReference(2)
+      return ref:getTarget(), ref, 2
+    end
+    if create_if_missing then
+      local group = SV:create("NoteGroup")
+      local ref = SV:create("NoteGroupReference")
+      project:addNoteGroup(group)
+      ref:setTarget(group)
+      track:addGroupReference(ref)
+      return group, ref, track:getNumGroups()
+    end
+    local ref = track:getGroupReference(1)
+    return ref:getTarget(), ref, 1
+  end
   if idx < 1 or idx > track:getNumGroups() then
     error(make_err("invalid_group", "group_index out of range: " .. tostring(idx)))
   end
   local ref = track:getGroupReference(idx)
-  return ref:getTarget(), ref
+  return ref:getTarget(), ref, idx
 end
 
 local function serialize_note(note, idx)
@@ -494,14 +512,14 @@ end
 function handlers.get_notes(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, false)
   local notes = make_array()
   for i = 1, group:getNumNotes() do
     notes[#notes + 1] = serialize_note(group:getNote(i), i)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     notes = notes,
   }
 end
@@ -509,7 +527,7 @@ end
 function handlers.add_notes(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, true)
   if type(params.notes) ~= "table" or #params.notes == 0 then
     error(make_err("invalid_input", "notes array must not be empty"))
   end
@@ -537,7 +555,7 @@ function handlers.add_notes(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     added_note_ids = added_ids,
     total_notes = group:getNumNotes(),
   }
@@ -546,7 +564,7 @@ end
 function handlers.update_notes(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, false)
   if type(params.notes) ~= "table" or #params.notes == 0 then
     error(make_err("invalid_input", "notes array must not be empty"))
   end
@@ -588,7 +606,7 @@ function handlers.update_notes(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     updated_note_ids = updated_ids,
   }
 end
@@ -596,7 +614,7 @@ end
 function handlers.remove_notes(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, false)
   project:newUndoRecord()
   local removed = 0
   if params.clear_all then
@@ -625,7 +643,7 @@ function handlers.remove_notes(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     removed_count = removed,
     remaining_notes = group:getNumNotes(),
   }
@@ -634,7 +652,7 @@ end
 function handlers.get_parameter(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, false)
   local auto = group:getParameter(params.parameter)
   if not auto then
     error(make_err("invalid_parameter", "parameter not available: " .. tostring(params.parameter)))
@@ -651,7 +669,7 @@ function handlers.get_parameter(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     parameter = auto:getType(),
     definition = auto:getDefinition(),
     points = points,
@@ -661,7 +679,7 @@ end
 function handlers.set_parameter_points(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, true)
   local auto = group:getParameter(params.parameter)
   if not auto then
     error(make_err("invalid_parameter", "parameter not available: " .. tostring(params.parameter)))
@@ -677,7 +695,7 @@ function handlers.set_parameter_points(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     parameter = auto:getType(),
     points_written = added,
   }
@@ -686,7 +704,7 @@ end
 function handlers.remove_parameter_points(params)
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
-  local group = get_group_checked(track, params.group_index)
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, false)
   local auto = group:getParameter(params.parameter)
   if not auto then
     error(make_err("invalid_parameter", "parameter not available: " .. tostring(params.parameter)))
@@ -705,7 +723,7 @@ function handlers.remove_parameter_points(params)
   end
   return {
     track_id = params.track_id,
-    group_index = params.group_index or 1,
+    group_index = resolved_idx,
     parameter = auto:getType(),
     removed = removed,
   }

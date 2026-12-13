@@ -105,6 +105,7 @@ local function new_track(name)
     getVoice = function() return voice end,
     setVoice = function(_, v) voice = v end,
   }
+  local group_refs = { main_ref }
   local mixer = {
     getGainDecibel = function() return mixer_state.gain end,
     setGainDecibel = function(_, v) mixer_state.gain = v end,
@@ -118,10 +119,14 @@ local function new_track(name)
   return {
     getName = function() return name end,
     setName = function(_, n) name = n end,
-    getNumGroups = function() return 1 end,
+    getNumGroups = function() return #group_refs end,
     getGroupReference = function(_, idx)
-      assert(idx == 1, "mock track only has group 1")
-      return main_ref
+      assert(group_refs[idx], "invalid group ref index: " .. tostring(idx))
+      return group_refs[idx]
+    end,
+    addGroupReference = function(_, ref)
+      group_refs[#group_refs + 1] = ref
+      return #group_refs
     end,
     getMixer = function() return mixer end,
     isBounced = function() return false end,
@@ -162,6 +167,7 @@ local project = {
   getTrack = function(_, idx) return tracks[idx] end,
   addTrack = function(_, t) tracks[#tracks + 1] = t; return #tracks end,
   removeTrack = function(_, idx) table.remove(tracks, idx) end,
+  addNoteGroup = function(_, _) return 1 end,
   getTimeAxis = function() return time_axis end,
   newUndoRecord = function() end,
 }
@@ -178,6 +184,14 @@ SV = {
   create = function(_, kind)
     if kind == "Track" then return new_track("New Track") end
     if kind == "Note" then return new_note() end
+    if kind == "NoteGroup" then return new_group() end
+    if kind == "NoteGroupReference" then
+      local target = nil
+      return {
+        setTarget = function(_, g) target = g end,
+        getTarget = function() return target end,
+      }
+    end
     error("unknown create kind: " .. tostring(kind))
   end,
   setTimeout = function(_, _, cb) pending_cb = cb end,
