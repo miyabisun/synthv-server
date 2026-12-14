@@ -104,6 +104,7 @@ local function new_track(name)
     getTarget = function() return main_group end,
     getVoice = function() return voice end,
     setVoice = function(_, v) voice = v end,
+    isMain = function() return true end,
   }
   local group_refs = { main_ref }
   local mixer = {
@@ -190,6 +191,7 @@ SV = {
       return {
         setTarget = function(_, g) target = g end,
         getTarget = function() return target end,
+        isMain = function() return false end,
       }
     end
     error("unknown create kind: " .. tostring(kind))

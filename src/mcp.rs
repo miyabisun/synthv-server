@@ -880,22 +880,32 @@ impl Tools {
 
         let mut opened = false;
         if args.open_in_synthv.unwrap_or(false) {
-            let status = tokio::process::Command::new("open")
-                .args(["-a", "Synthesizer V Studio 2 Pro"])
-                .arg(&svp_path)
-                .status()
-                .await;
-            match status {
-                Ok(s) if s.success() => opened = true,
-                Ok(s) => {
+            let status = self.bridge.status().await;
+            let Some(pid) = status.synthv.pid.filter(|_| status.synthv.running) else {
+                return tool_error(format!(
+                    "wrote {} but Synthesizer V Studio 2 Pro is not running",
+                    svp_path.display()
+                ));
+            };
+            let Ok(pid_i32) = i32::try_from(pid) else {
+                return tool_error(format!("invalid SynthV pid {pid}"));
+            };
+            let path_clone = svp_path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::macos_ax::open_svp_file(pid_i32, &path_clone)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => opened = true,
+                Ok(Err(e)) => {
                     return tool_error(format!(
-                        "wrote {} but failed to open in Synthesizer V Studio 2 Pro (exit={s})",
+                        "wrote {} but failed to open in Synthesizer V Studio 2 Pro: {e}",
                         svp_path.display()
                     ));
                 }
                 Err(e) => {
                     return tool_error(format!(
-                        "wrote {} but failed to launch `open`: {e}",
+                        "wrote {} but AX open task failed: {e}",
                         svp_path.display()
                     ));
                 }

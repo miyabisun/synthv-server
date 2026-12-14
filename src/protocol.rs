@@ -137,7 +137,7 @@ impl fmt::Display for ProtocolError {
                 f,
                 "SynthV Lua bridge is not running ({detail}); start Scripts > SynthV Server > Start Bridge in Synthesizer V Studio 2 Pro"
             ),
-            Self::Timeout(detail) => write!(f, "timed out waiting for SynthV Lua bridge: {detail}"),
+            Self::Timeout(detail) => write!(f, "timed out: {detail}"),
             Self::BridgeError { code, message } => {
                 write!(f, "SynthV bridge error [{code}]: {message}")
             }

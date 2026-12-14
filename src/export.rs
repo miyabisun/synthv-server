@@ -44,13 +44,14 @@ pub trait Exporter: Send + Sync {
     fn export_dir(&self) -> &Path;
 }
 
-/// macOS WAV exporter driving Synthesizer V Studio 2 Pro via `AppleScript` / Accessibility API.
+/// macOS WAV exporter driving Synthesizer V Studio 2 Pro via native Accessibility API
+/// (or a custom shortcut via `osascript` when `SYNTHV_EXPORT_SHORTCUT` is set).
 ///
 /// Trigger modes:
 /// - If `SYNTHV_EXPORT_SHORTCUT` is set (e.g. `cmd+shift+e`), sends that custom shortcut
 ///   bound to `Export to Files` in Synthesizer V Studio 2 settings.
-/// - Otherwise uses Accessibility API (`System Events`) to locate and press the
-///   `Export to Files` / `ファイルへ書き出し` button in the Render Panel.
+/// - Otherwise uses native macOS `AXUIElement` / `CoreGraphics` to open the Render Panel
+///   and click the `Export to Files` button.
 pub struct MacOsExporter {
     export_dir: PathBuf,
     shortcut: Option<String>,
@@ -66,15 +67,23 @@ impl MacOsExporter {
     }
 
     async fn trigger_export(&self, target_dir: &Path, stem: &str) -> Result<(), ProtocolError> {
+        let proc_info = SystemProcessChecker.check().await;
+        let Some(pid) = proc_info.pid.filter(|_| proc_info.running) else {
+            return Err(ProtocolError::SynthVNotRunning);
+        };
+        if macos_ax::is_screen_locked() {
+            return Err(ProtocolError::BridgeError {
+                code: "screen_locked".to_owned(),
+                message: "macOS screen is locked (CGSSessionScreenIsLocked=true); unlock the GUI session to export WAV".to_owned(),
+            });
+        }
         if self.shortcut.is_none() {
-            let proc_info = SystemProcessChecker.check().await;
-            let Some(pid) = proc_info.pid.filter(|_| proc_info.running) else {
-                return Err(ProtocolError::SynthVNotRunning);
-            };
             let pid_i32 = i32::try_from(pid)
                 .map_err(|_| ProtocolError::InvalidInput(format!("pid {pid} out of i32 range")))?;
+            let dir_owned = target_dir.to_path_buf();
+            let stem_owned = stem.to_owned();
             let res = tokio::task::spawn_blocking(move || {
-                macos_ax::click_export_to_files_button(pid_i32)
+                macos_ax::click_export_to_files_button(pid_i32, &dir_owned, &stem_owned)
             })
             .await
             .map_err(|e| ProtocolError::Io(format!("AX export task join error: {e}")))?;
@@ -241,6 +250,18 @@ pub async fn wait_and_validate_wav(
     )))
 }
 
+/// Returns `true` if `filename` is a WAV file produced for `stem` (`{stem}.wav` or `{stem}_*.wav`).
+#[must_use]
+pub(crate) fn matches_export_stem(filename: &str, stem: &str) -> bool {
+    let Some(base) = filename.strip_suffix(".wav") else {
+        return false;
+    };
+    base == stem
+        || base
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
 fn find_rendered_wav(
     expected: &Path,
     export_dir: &Path,
@@ -256,11 +277,8 @@ fn find_rendered_wav(
     let entries = std::fs::read_dir(export_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("wav") {
-            continue;
-        }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !name.starts_with(stem) {
+        if !matches_export_stem(name, stem) {
             continue;
         }
         if let Ok(meta) = entry.metadata()
@@ -270,6 +288,25 @@ fn find_rendered_wav(
         }
     }
     None
+}
+
+fn remove_stale_wavs(export_dir: &Path, stem: &str) -> Result<(), ProtocolError> {
+    let Ok(entries) = std::fs::read_dir(export_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches_export_stem(name, stem) {
+            std::fs::remove_file(&path).map_err(|e| {
+                ProtocolError::Io(format!(
+                    "failed to remove stale export {}: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 impl Exporter for MacOsExporter {
@@ -282,6 +319,8 @@ impl Exporter for MacOsExporter {
             tokio::fs::create_dir_all(&self.export_dir)
                 .await
                 .map_err(|e| ProtocolError::Io(format!("failed to create export dir: {e}")))?;
+
+            remove_stale_wavs(&self.export_dir, &stem)?;
 
             let started_at = std::time::SystemTime::now()
                 .checked_sub(Duration::from_secs(1))
@@ -356,6 +395,39 @@ mod tests {
         assert_eq!(
             result.wav.sample_rate, 48_000,
             "sample rate should be 48kHz"
+        );
+    }
+
+    #[test]
+    fn remove_stale_wavs_only_deletes_matching_stem() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("song.wav"), b"old").unwrap();
+        std::fs::write(dir.join("song_MixDown.wav"), b"old").unwrap();
+        std::fs::write(dir.join("song.svp"), b"keep").unwrap();
+        std::fs::write(dir.join("song2_MixDown.wav"), b"keep").unwrap();
+
+        remove_stale_wavs(dir, "song").unwrap();
+
+        assert!(
+            !dir.join("song.wav").exists(),
+            "exact stem wav should be removed"
+        );
+        assert!(
+            !dir.join("song_MixDown.wav").exists(),
+            "prefixed stem wav should be removed"
+        );
+        assert!(
+            dir.join("song.svp").exists(),
+            "svp project file must not be removed"
+        );
+        assert!(
+            dir.join("song2_MixDown.wav").exists(),
+            "other stem wav must not be removed"
+        );
+        assert!(
+            !matches_export_stem("song2_MixDown.wav", "song"),
+            "find_rendered_wav stem matcher must not collide with song2"
         );
     }
 }

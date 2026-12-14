@@ -3,7 +3,7 @@
 -- Place in:
 --   ~/Library/Application Support/Dreamtonics/Synthesizer V Studio 2/scripts/
 
-local BRIDGE_VERSION = "0.1.0"
+local BRIDGE_VERSION = "0.1.1"
 local BRIDGE_DIR = os.getenv("SYNTHV_BRIDGE_DIR") or "/tmp/synthv-server"
 local PENDING_REQUEST_PATH = BRIDGE_DIR .. "/requests/pending.json"
 local RESPONSES_DIR = BRIDGE_DIR .. "/responses"
@@ -300,21 +300,26 @@ local function get_track_checked(project, track_id)
 end
 
 local function get_group_checked(project, track, group_index, create_if_missing)
+  if group_index ~= nil and tonumber(group_index) == nil then
+    error(make_err("invalid_group", "group_index must be an integer: " .. tostring(group_index)))
+  end
   local idx = tonumber(group_index)
   if not idx or idx == 1 then
-    -- Synthesizer V Studio 2 forbids addNote on the track's main group (index 1).
-    -- Default to the first non-main NoteGroup (index 2), creating one on write if needed.
-    if track:getNumGroups() >= 2 then
-      local ref = track:getGroupReference(2)
-      return ref:getTarget(), ref, 2
+    -- Synthesizer V Studio 2 forbids addNote on the track's main group (isMain() == true).
+    -- Pick the first non-main NoteGroupReference, creating one on write if needed.
+    for i = 1, track:getNumGroups() do
+      local ref = track:getGroupReference(i)
+      if not ref:isMain() then
+        return ref:getTarget(), ref, i
+      end
     end
     if create_if_missing then
       local group = SV:create("NoteGroup")
       local ref = SV:create("NoteGroupReference")
       project:addNoteGroup(group)
       ref:setTarget(group)
-      track:addGroupReference(ref)
-      return group, ref, track:getNumGroups()
+      local new_idx = track:addGroupReference(ref)
+      return group, ref, new_idx
     end
     local ref = track:getGroupReference(1)
     return ref:getTarget(), ref, 1
@@ -525,13 +530,13 @@ function handlers.get_notes(params)
 end
 
 function handlers.add_notes(params)
-  local project = SV:getProject()
-  local track = get_track_checked(project, params.track_id)
-  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, true)
   if type(params.notes) ~= "table" or #params.notes == 0 then
     error(make_err("invalid_input", "notes array must not be empty"))
   end
+  local project = SV:getProject()
+  local track = get_track_checked(project, params.track_id)
   project:newUndoRecord()
+  local group, _, resolved_idx = get_group_checked(project, track, params.group_index, true)
   local added_ids = make_array()
   for _, item in ipairs(params.notes) do
     local note = SV:create("Note")
@@ -677,14 +682,17 @@ function handlers.get_parameter(params)
 end
 
 function handlers.set_parameter_points(params)
+  if type(params.parameter) ~= "string" or params.parameter == "" then
+    error(make_err("invalid_parameter", "parameter name must not be empty"))
+  end
   local project = SV:getProject()
   local track = get_track_checked(project, params.track_id)
+  project:newUndoRecord()
   local group, _, resolved_idx = get_group_checked(project, track, params.group_index, true)
   local auto = group:getParameter(params.parameter)
   if not auto then
     error(make_err("invalid_parameter", "parameter not available: " .. tostring(params.parameter)))
   end
-  project:newUndoRecord()
   if params.replace_all then
     auto:removeAll()
   end
